@@ -1138,6 +1138,17 @@ launcher_exit(int code, Datum arg)
 	if (launcher_running)
 	{
 		LWLockAcquire(DataChecksumsWorkerLock, LW_EXCLUSIVE);
+
+		/*
+		 * Increment the invocation number so that if a worker is running, it
+		 * will see that the current invocation aborted and bail out quickly.
+		 * We also send SIGTERM to the worker, but bumping the invocation
+		 * number covers the case that the worker was launched, but we hadn't
+		 * set DataChecksumState->worker_pid yet.
+		 */
+		DataChecksumState->worker_invocation =
+			++DataChecksumState->worker_invocation_counter;
+
 		if (DataChecksumState->worker_pid != InvalidPid)
 		{
 			ereport(LOG,
