@@ -1012,6 +1012,8 @@ ProcessDatabase(DataChecksumsWorkerDatabase *db)
 		return DATACHECKSUMSWORKER_FAILED;
 	}
 
+	INJECTION_POINT("datachecksumsworker-launcher-worker-registered", NULL);
+
 	/*
 	 * While this expects to wait for BGWORKER_STARTUP it may return _STOPPED
 	 * if the worker was terminated in the meantime so we must check status.

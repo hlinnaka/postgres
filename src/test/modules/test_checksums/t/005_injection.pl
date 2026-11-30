@@ -206,6 +206,61 @@ like(
 	'file_copy error message in log');
 
 # ---------------------------------------------------------------------------
+# Test that the worker stops if the launcher exits before it has learned the
+# worker's PID, and so cannot signal it.
+#
+
+disable_data_checksums($node, wait => 1);
+$node_loglocation = -s $node->logfile;
+
+# Hold the launcher after it has registered the worker, and the worker before
+# it finishes processing its database.
+$node->safe_psql('postgres',
+	"SELECT injection_points_attach('datachecksumsworker-launcher-worker-registered','wait');"
+);
+$node->safe_psql('postgres',
+	"SELECT injection_points_attach('datachecksumsworker-fake-temptable-wait','wait');"
+);
+
+enable_data_checksums($node);
+$node->wait_for_event('datachecksums launcher',
+	'datachecksumsworker-launcher-worker-registered');
+$node->wait_for_event('datachecksums worker',
+	'datachecksumsworker-fake-temptable-wait');
+
+# Terminate the launcher while it doesn't know the worker's PID yet.
+$node->safe_psql('postgres',
+		"SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity "
+	  . "WHERE backend_type = 'datachecksums launcher';");
+$node->poll_query_until('postgres',
+		"SELECT count(*) = 0 FROM pg_catalog.pg_stat_activity "
+	  . "WHERE backend_type = 'datachecksums launcher';")
+  or die "timed out waiting for datachecksums launcher to exit";
+$node->safe_psql('postgres',
+	"SELECT injection_points_detach('datachecksumsworker-launcher-worker-registered');"
+);
+
+# Release the worker.  It must notice that the launcher is gone and abort,
+# rather than carry on processing.
+$node->safe_psql('postgres',
+	"SELECT injection_points_wakeup('datachecksumsworker-fake-temptable-wait');"
+);
+$node->safe_psql('postgres',
+	"SELECT injection_points_detach('datachecksumsworker-fake-temptable-wait');"
+);
+$node->poll_query_until('postgres',
+		"SELECT count(*) = 0 FROM pg_catalog.pg_stat_activity "
+	  . "WHERE backend_type = 'datachecksums worker';")
+  or die "timed out waiting for datachecksums worker to exit";
+
+$log = PostgreSQL::Test::Utils::slurp_file($node->logfile, $node_loglocation);
+like(
+	$log,
+	qr/data checksum processing aborted in database OID/,
+	'worker aborted after the launcher exited');
+test_checksum_state($node, 'off');
+
+# ---------------------------------------------------------------------------
 # Test teardown
 #
 
