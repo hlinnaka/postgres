@@ -17,10 +17,10 @@
 
 #include "catalog/pg_type_d.h"
 #include "funcapi.h"
+#include "ipc/interrupt.h"
 #include "mb/pg_wchar.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
-#include "storage/procsignal.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
@@ -252,23 +252,22 @@ pg_get_backend_memory_contexts(PG_FUNCTION_ARGS)
 
 /*
  * pg_log_backend_memory_contexts
- *		Signal a backend or an auxiliary process to log its memory contexts.
+ *		Request a backend or an auxiliary process to log its memory contexts.
  *
- * By default, only superusers are allowed to signal to log the memory
- * contexts because allowing any users to issue this request at an unbounded
- * rate would cause lots of log messages and which can lead to denial of
- * service. Additional roles can be permitted with GRANT.
+ * By default, only superusers are allowed to call this, because allowing any
+ * users to issue this request at an unbounded rate would cause lots of log
+ * messages and which can lead to denial of service.  Additional roles can be
+ * permitted with GRANT.
  *
- * On receipt of this signal, a backend or an auxiliary process sets the flag
- * in the signal handler, which causes the next CHECK_FOR_INTERRUPTS()
- * or process-specific interrupt handler to log the memory contexts.
+ * On receipt of this request, the next CHECK_FOR_INTERRUPTS() or
+ * process-specific interrupt handler in the target backend or auxiliary
+ * process will log the memory contexts.
  */
 Datum
 pg_log_backend_memory_contexts(PG_FUNCTION_ARGS)
 {
 	int			pid = PG_GETARG_INT32(0);
 	PGPROC	   *proc;
-	ProcNumber	procNumber = INVALID_PROC_NUMBER;
 
 	/*
 	 * See if the process with given pid is a backend or an auxiliary process.
@@ -297,12 +296,16 @@ pg_log_backend_memory_contexts(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(false);
 	}
 
-	procNumber = GetNumberFromPGProc(proc);
-	if (SendProcSignal(pid, PROCSIG_LOG_MEMORY_CONTEXT, procNumber) < 0)
+	/*
+	 * Re-check the PID when sending, in case the process exited and its
+	 * PGPROC was reused by another process in the meantime.
+	 */
+	if (!SendInterruptWithPid(INTERRUPT_LOG_MEMORY_CONTEXT,
+							  GetNumberFromPGProc(proc), pid))
 	{
 		/* Again, just a warning to allow loops */
 		ereport(WARNING,
-				(errmsg("could not send signal to process %d: %m", pid)));
+				(errmsg("PID %d is not a PostgreSQL server process", pid)));
 		PG_RETURN_BOOL(false);
 	}
 

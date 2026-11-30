@@ -44,7 +44,6 @@
 #include "commands/repack.h"
 #include "commands/vacuum.h"
 #include "ipc/interrupt.h"
-#include "ipc/signal_handlers.h"
 #include "nodes/makefuncs.h"
 #include "pgstat.h"
 #include "postmaster/autovacuum.h"
@@ -2516,9 +2515,6 @@ vacuum_delay_point(bool is_analyze)
 	/* Always check for interrupts */
 	CHECK_FOR_INTERRUPTS();
 
-	if (InterruptPending)
-		return;
-
 	if (IsParallelWorker())
 	{
 		/*
@@ -2529,7 +2525,7 @@ vacuum_delay_point(bool is_analyze)
 		parallel_vacuum_update_shared_delay_params();
 	}
 
-	if (!VacuumCostActive && !ConfigReloadPending)
+	if (!VacuumCostActive && !InterruptPending(INTERRUPT_CONFIG_RELOAD))
 		return;
 
 	/*
@@ -2538,9 +2534,9 @@ vacuum_delay_point(bool is_analyze)
 	 * [autovacuum_]vacuum_cost_delay to take effect while a table is being
 	 * vacuumed or analyzed.
 	 */
-	if (ConfigReloadPending && AmAutoVacuumWorkerProcess())
+	if (InterruptPending(INTERRUPT_CONFIG_RELOAD) && AmAutoVacuumWorkerProcess())
 	{
-		ConfigReloadPending = false;
+		ClearInterrupt(INTERRUPT_CONFIG_RELOAD);
 		ProcessConfigFile(PGC_SIGHUP);
 		VacuumUpdateCosts();
 
@@ -2639,8 +2635,8 @@ vacuum_delay_point(bool is_analyze)
 		/*
 		 * We don't want to ignore postmaster death during very long vacuums
 		 * with vacuum_cost_delay configured.  We can't use the usual
-		 * WaitLatch() approach here because we want microsecond-based sleep
-		 * durations above.
+		 * WaitInterrupt() approach here because we want microsecond-based
+		 * sleep durations above.
 		 */
 		if (IsUnderPostmaster && !PostmasterIsAlive())
 			exit(1);
@@ -2719,7 +2715,7 @@ compute_parallel_delay(void)
 		/*
 		 * Avoid uselessly long delays, as in a non-parallel vacuum. Also
 		 * never sleep more than 1s at once, as sleeping any longer in
-		 * pg_usleep() keeps the process from responding to latches and
+		 * pg_usleep() keeps the process from responding to interrupts and
 		 * signals promptly.
 		 */
 		msec = Min(msec, Min(vacuum_cost_delay * 4 * nworkers, 1000));
