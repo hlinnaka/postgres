@@ -1,11 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * ipc.h
- *	  POSTGRES inter-process communication definitions.
- *
- * This file is misnamed, as it no longer has much of anything directly
- * to do with IPC.  The functionality here is concerned with managing
- * exit-time cleanup for either a postmaster or a backend.
+ *	  Exit-time cleanup for postmaster and backends
  *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
