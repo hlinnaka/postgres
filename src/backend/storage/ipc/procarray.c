@@ -3488,35 +3488,32 @@ SignalRecoveryConflict(PGPROC *proc, pid_t pid, RecoveryConflictReason reason)
 bool
 SignalRecoveryConflictWithVirtualXID(VirtualTransactionId vxid, RecoveryConflictReason reason)
 {
-	ProcArrayStruct *arrayP = procArray;
-	int			index;
+	PGPROC	   *proc;
 	pid_t		pid = 0;
+	VirtualTransactionId procvxid;
+
+	Assert(VirtualTransactionIdIsValid(vxid));
+	Assert(vxid.procNumber != INVALID_PROC_NUMBER);
+
+	proc = GetPGProcByNumber(vxid.procNumber);
 
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
 
-	for (index = 0; index < arrayP->numProcs; index++)
+	GET_VXID_FROM_PGPROC(procvxid, *proc);
+
+	if (procvxid.procNumber == vxid.procNumber &&
+		procvxid.localTransactionId == vxid.localTransactionId)
 	{
-		int			pgprocno = arrayP->pgprocnos[index];
-		PGPROC	   *proc = &allProcs[pgprocno];
-		VirtualTransactionId procvxid;
-
-		GET_VXID_FROM_PGPROC(procvxid, *proc);
-
-		if (procvxid.procNumber == vxid.procNumber &&
-			procvxid.localTransactionId == vxid.localTransactionId)
+		pid = proc->pid;
+		if (pid != 0)
 		{
-			pid = proc->pid;
-			if (pid != 0)
-			{
-				(void) pg_atomic_fetch_or_u32(&proc->pendingRecoveryConflicts, (1 << reason));
+			(void) pg_atomic_fetch_or_u32(&proc->pendingRecoveryConflicts, (1 << reason));
 
-				/*
-				 * Kill the pid if it's still here. If not, that's what we
-				 * wanted so ignore any errors.
-				 */
-				(void) SendProcSignal(pid, PROCSIG_RECOVERY_CONFLICT, vxid.procNumber);
-			}
-			break;
+			/*
+			 * Kill the pid if it's still here. If not, that's what we
+			 * wanted so ignore any errors.
+			 */
+			(void) SendProcSignal(pid, PROCSIG_RECOVERY_CONFLICT, vxid.procNumber);
 		}
 	}
 
