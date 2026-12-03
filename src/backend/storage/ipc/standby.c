@@ -72,10 +72,11 @@ static HTAB *RecoveryLockXidHash = NULL;
  */
 #define BUFFERPIN_CONFLICT_RESEND_MS	1000
 
+#define STANDBY_INITIAL_WAIT_MS  1
+
 static void ResolveRecoveryConflictWithVirtualXIDs(VirtualTransactionId *waitlist,
 												   RecoveryConflictReason reason,
-												   uint32 wait_event_info,
-												   bool report_waiting);
+												   uint32 wait_event_info);
 static void SendRecoveryConflictWithBufferPin(RecoveryConflictReason reason);
 static XLogRecPtr LogCurrentRunningXacts(RunningTransactions CurrRunningXacts);
 static void LogAccessExclusiveLocks(int nlocks, xl_standby_lock *locks);
@@ -224,44 +225,6 @@ GetStandbyLimitTime(void)
 	}
 }
 
-#define STANDBY_INITIAL_WAIT_US  1000
-static int	standbyWait_us = STANDBY_INITIAL_WAIT_US;
-
-/*
- * Standby wait logic for ResolveRecoveryConflictWithVirtualXIDs.
- * We wait here for a while then return. If we decide we can't wait any
- * more then we return true, if we can wait some more return false.
- */
-static bool
-WaitExceedsMaxStandbyDelay(uint32 wait_event_info)
-{
-	TimestampTz ltime;
-
-	CHECK_FOR_INTERRUPTS();
-
-	/* Are we past the limit time? */
-	ltime = GetStandbyLimitTime();
-	if (ltime && GetCurrentTimestamp() >= ltime)
-		return true;
-
-	/*
-	 * Sleep a bit (this is essential to avoid busy-waiting).
-	 */
-	pgstat_report_wait_start(wait_event_info);
-	pg_usleep(standbyWait_us);
-	pgstat_report_wait_end();
-
-	/*
-	 * Progressively increase the sleep times, but not to more than 1s, since
-	 * pg_usleep isn't interruptible on some platforms.
-	 */
-	standbyWait_us *= 2;
-	if (standbyWait_us > 1000000)
-		standbyWait_us = 1000000;
-
-	return false;
-}
-
 /*
  * Log the recovery conflict.
  *
@@ -351,111 +314,47 @@ LogRecoveryConflict(RecoveryConflictReason reason, TimestampTz wait_start,
  * recovery processing. Judgement has already been passed on it within
  * a specific rmgr. Here we just issue the orders to the procs. The procs
  * then throw the required error as instructed.
- *
- * If report_waiting is true, "waiting" is reported in PS display and the
- * wait for recovery conflict is reported in the log, if necessary. If
- * the caller is responsible for reporting them, report_waiting should be
- * false. Otherwise, both the caller and this function report the same
- * thing unexpectedly.
  */
 static void
 ResolveRecoveryConflictWithVirtualXIDs(VirtualTransactionId *waitlist,
 									   RecoveryConflictReason reason,
-									   uint32 wait_event_info,
-									   bool report_waiting)
+									   uint32 wait_event_info)
 {
-	TimestampTz waitStart = 0;
-	bool		waiting = false;
-	bool		logged_recovery_conflict = false;
+	ResolveRecoveryConflictState state;
 
-	/* Fast exit, to avoid a kernel call if there's no work to be done. */
+	/* Fast exit if there's no work to be done. */
 	if (!VirtualTransactionIdIsValid(*waitlist))
 		return;
 
-	/* Set the wait start timestamp for reporting */
-	if (report_waiting && (log_recovery_conflict_waits || update_process_title))
-		waitStart = GetCurrentTimestamp();
+	/* adjust the process title to indicate that it's waiting */
+	set_ps_display_suffix("waiting");
 
-	while (VirtualTransactionIdIsValid(*waitlist))
+	state.reason = reason;
+	state.wait_event_info = wait_event_info;
+	state.wait_start = GetCurrentTimestamp();
+	state.logged_recovery_conflict = false;
+	state.deadlock_check_needed = false;
+	state.vxids = waitlist;
+	state.remaining_idx = 0;
+	state.standby_wait_ms = STANDBY_INITIAL_WAIT_MS;
+
+	/* don't adjust MyProc->waitStart here, that's only for lock waits */
+
+	while (VirtualTransactionIdIsValid(state.vxids[state.remaining_idx]))
 	{
-		/* reset standbyWait_us for each xact we wait for */
-		standbyWait_us = STANDBY_INITIAL_WAIT_US;
-
-		/* wait until the virtual xid is gone */
-		while (!VirtualXactLock(*waitlist, false))
+		if (VirtualXactLock(state.vxids[state.remaining_idx], false))
 		{
-			/* Is it time to kill it? */
-			if (WaitExceedsMaxStandbyDelay(wait_event_info))
-			{
-				bool		signaled;
+			state.remaining_idx++;
 
-				/*
-				 * Now find out who to throw out of the balloon.
-				 */
-				Assert(VirtualTransactionIdIsValid(*waitlist));
-				signaled = SignalRecoveryConflictWithVirtualXID(*waitlist, reason);
-
-				/*
-				 * Wait a little bit for it to die so that we avoid flooding
-				 * an unresponsive backend when system is heavily loaded.
-				 */
-				if (signaled)
-					pg_usleep(5000L);
-			}
-
-			if (waitStart != 0 && (!logged_recovery_conflict || !waiting))
-			{
-				TimestampTz now = 0;
-				bool		maybe_log_conflict;
-				bool		maybe_update_title;
-
-				maybe_log_conflict = (log_recovery_conflict_waits && !logged_recovery_conflict);
-				maybe_update_title = (update_process_title && !waiting);
-
-				/* Get the current timestamp if not report yet */
-				if (maybe_log_conflict || maybe_update_title)
-					now = GetCurrentTimestamp();
-
-				/*
-				 * Report via ps if we have been waiting for more than 500
-				 * msec (should that be configurable?)
-				 */
-				if (maybe_update_title &&
-					TimestampDifferenceExceeds(waitStart, now, 500))
-				{
-					set_ps_display_suffix("waiting");
-					waiting = true;
-				}
-
-				/*
-				 * Emit the log message if the startup process is waiting
-				 * longer than deadlock_timeout for recovery conflict.
-				 */
-				if (maybe_log_conflict &&
-					TimestampDifferenceExceeds(waitStart, now, DeadlockTimeout))
-				{
-					LogRecoveryConflict(reason, waitStart, now, waitlist, true);
-					logged_recovery_conflict = true;
-				}
-			}
+			/* reset exponential backoff for each xact we wait for */
+			state.standby_wait_ms = STANDBY_INITIAL_WAIT_MS;
+			continue;
 		}
 
-		/* The virtual transaction is gone now, wait for the next one */
-		waitlist++;
+		ResolveRecoveryConflictWait(&state);
 	}
 
-	/*
-	 * Emit the log message if recovery conflict was resolved but the startup
-	 * process waited longer than deadlock_timeout for it.
-	 */
-	if (logged_recovery_conflict)
-		LogRecoveryConflict(reason, waitStart, GetCurrentTimestamp(),
-							NULL, false);
-
-	/* reset ps display to remove the suffix if we added one */
-	if (waiting)
-		set_ps_display_remove_suffix();
-
+	FinishResolveRecoveryConflict(&state);
 }
 
 /*
@@ -494,14 +393,13 @@ ResolveRecoveryConflictWithSnapshot(TransactionId snapshotConflictHorizon,
 										 locator.dbOid);
 	ResolveRecoveryConflictWithVirtualXIDs(backends,
 										   RECOVERY_CONFLICT_SNAPSHOT,
-										   WAIT_EVENT_RECOVERY_CONFLICT_SNAPSHOT,
-										   true);
+										   WAIT_EVENT_RECOVERY_CONFLICT_SNAPSHOT);
 
 	/*
-	 * Note that WaitExceedsMaxStandbyDelay() is not taken into account here
-	 * (as opposed to ResolveRecoveryConflictWithVirtualXIDs() above). That
-	 * seems OK, given that this kind of conflict should not normally be
-	 * reached, e.g. due to using a physical replication slot.
+	 * Note that max_standby_*_delay are not taken into account here (as
+	 * opposed to ResolveRecoveryConflictWithVirtualXIDs() above).  That seems
+	 * OK, given that this kind of conflict should not normally be reached,
+	 * e.g. due to using a physical replication slot.
 	 */
 	if (IsLogicalDecodingEnabled() && isCatalogRel)
 		InvalidateObsoleteReplicationSlots(RS_INVAL_HORIZON, 0, locator.dbOid,
@@ -565,8 +463,7 @@ ResolveRecoveryConflictWithTablespace(Oid tsid)
 												InvalidOid);
 	ResolveRecoveryConflictWithVirtualXIDs(temp_file_users,
 										   RECOVERY_CONFLICT_TABLESPACE,
-										   WAIT_EVENT_RECOVERY_CONFLICT_TABLESPACE,
-										   true);
+										   WAIT_EVENT_RECOVERY_CONFLICT_TABLESPACE);
 }
 
 void
@@ -610,11 +507,20 @@ BeginResolveRecoveryConflictWithLock(ResolveRecoveryConflictState *state, LOCKTA
 	set_ps_display_suffix("waiting");
 
 	state->reason = RECOVERY_CONFLICT_LOCK;
-	state->wait_event_info =  PG_WAIT_LOCK | locktag.locktag_type;
+	state->wait_event_info = PG_WAIT_LOCK | locktag.locktag_type;
 	state->locktag = locktag;
+
+	/*
+	 * vxids is set lazily, if we need to log or cancel the conflicting
+	 * backends
+	 */
+	state->vxids = NULL;
+	state->remaining_idx = 0;
+
 	state->wait_start = GetCurrentTimestamp();
 	state->logged_recovery_conflict = false;
 	state->deadlock_check_needed = true;
+	state->standby_wait_ms = -1;
 
 	/*
 	 * Update waitStart if first time through after the startup process
@@ -653,9 +559,12 @@ BeginResolveRecoveryConflictWithBufferPin(ResolveRecoveryConflictState *state,
 	state->reason = RECOVERY_CONFLICT_BUFFERPIN;
 	state->wait_event_info = WAIT_EVENT_BUFFER_CLEANUP;
 	state->buffer = buffer;
+	state->vxids = NULL;
+	state->remaining_idx = 0;
 	state->wait_start = GetCurrentTimestamp();
 	state->logged_recovery_conflict = false;
 	state->deadlock_check_needed = true;
+	state->standby_wait_ms = -1;
 
 	/* don't adjust MyProc->waitStart here, that's only for lock waits */
 }
@@ -675,9 +584,8 @@ BeginResolveRecoveryConflictWithBufferPin(ResolveRecoveryConflictState *state,
  * The exact method of clearing conflicts depends on the kind of conflict:
  *
  * - If we're waiting for a lock, we cancel all backends holding a conflicting
- *   lock (TODO: is that true?).  As we are already queued to be granted the
- *   lock, no new lock requests conflicting with ours will be granted in the
- *   meantime.
+ *   lock.  As we are already queued to be granted the lock, no new lock
+ *   requests conflicting with ours will be granted in the meantime.
  *
  * - If we're waiting for backends holding buffer pins, conflicts are resolved
  *   by sending a PROCSIG signal to all backends to check if they hold one of
@@ -700,11 +608,20 @@ BeginResolveRecoveryConflictWithBufferPin(ResolveRecoveryConflictState *state,
  *   former sequence here, the latter sequence is checked prior to the query
  *   sleeping, in CheckRecoveryConflictDeadlock().
  *
- * - Deadlocks involving buffer pins can happen because TODO
+ * - Deadlocks involving buffer pins can happen when the startup process waits
+ *   for a pin, and the backend holding the pin is waiting for a lock held by
+ *   the startup process.  The regular deadlock detector cannot detect this
+ *   because the buffer pin wait is not visible to the lock manager.
  *
  * Deadlocks are extremely rare, and relatively expensive to check for,
  * so we don't do a deadlock check right away ... only if we have had to wait
  * at least deadlock_timeout.
+ *
+ * The sleep will be interrupted if the process latch is set.  Usually that
+ * happens when the lock we're waiting for has been acquired, or the pin we're
+ * waiting for has been released, but this function will return regardless of
+ * the reason, and the caller is responsible for re-checking whether the conflict
+ * has been cleared.
  */
 void
 ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state)
@@ -716,7 +633,9 @@ ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state)
 
 	Assert(InHotStandby);
 	Assert(state->reason == RECOVERY_CONFLICT_LOCK ||
-		   state->reason == RECOVERY_CONFLICT_BUFFERPIN);
+		   state->reason == RECOVERY_CONFLICT_BUFFERPIN ||
+		   state->reason == RECOVERY_CONFLICT_SNAPSHOT ||
+		   state->reason == RECOVERY_CONFLICT_TABLESPACE);
 
 	now = GetCurrentTimestamp();
 
@@ -728,30 +647,17 @@ ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state)
 		!state->logged_recovery_conflict &&
 		TimestampDifferenceExceeds(state->wait_start, now, DeadlockTimeout))
 	{
-		if (state->reason == RECOVERY_CONFLICT_LOCK)
+		if (state->reason == RECOVERY_CONFLICT_LOCK && state->vxids == NULL)
 		{
-			VirtualTransactionId *vxids;
-			int			cnt;
-
-			vxids = GetLockConflicts(&state->locktag,
-									 AccessExclusiveLock, &cnt);
-
-			/*
-			 * Log the recovery conflict and the list of PIDs of
-			 * backends holding the conflicting lock. Note that we do
-			 * logging even if there are no such backends right now
-			 * because the startup process here has already waited
-			 * longer than deadlock_timeout.
-			 */
-			LogRecoveryConflict(RECOVERY_CONFLICT_LOCK,
-								state->wait_start, now,
-								cnt > 0 ? vxids : NULL, true);
+			state->vxids = GetLockConflicts(&state->locktag,
+											AccessExclusiveLock, NULL);
+			state->remaining_idx = 0;
 		}
-		else
-		{
-			LogRecoveryConflict(RECOVERY_CONFLICT_BUFFERPIN,
-								state->wait_start, now, NULL, true);
-		}
+
+		LogRecoveryConflict(state->reason, state->wait_start, now,
+							state->vxids ? &state->vxids[state->remaining_idx] : NULL,
+							true);
+
 		state->logged_recovery_conflict = true;
 	}
 
@@ -761,24 +667,47 @@ ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state)
 	limit_time = GetStandbyLimitTime();
 	if (limit_time != 0 && now >= limit_time)
 	{
-		if (state->reason == RECOVERY_CONFLICT_LOCK)
+		if (state->reason == RECOVERY_CONFLICT_LOCK && state->vxids == NULL)
 		{
-			VirtualTransactionId *backends;
+			state->vxids = GetLockConflicts(&state->locktag,
+											AccessExclusiveLock, NULL);
+			state->remaining_idx = 0;
+		}
+		if (state->reason != RECOVERY_CONFLICT_BUFFERPIN)
+		{
+			bool		signaled = false;
 
-			backends = GetLockConflicts(&state->locktag,
-										AccessExclusiveLock, NULL);
+			while (VirtualTransactionIdIsValid(state->vxids[state->remaining_idx]))
+			{
+				signaled = SignalRecoveryConflictWithVirtualXID(state->vxids[state->remaining_idx], state->reason);
+				if (signaled)
+					break;
+				state->remaining_idx++;
+			}
+			if (!signaled)
+			{
+				if (state->reason == RECOVERY_CONFLICT_LOCK)
+				{
+					state->vxids = NULL;
 
-			/*
-			 * Prevent ResolveRecoveryConflictWithVirtualXIDs() from reporting
-			 * "waiting" in PS display by disabling its argument report_waiting
-			 * because the caller, WaitOnLock(), has already reported that.
-			 */
-			ResolveRecoveryConflictWithVirtualXIDs(backends,
-												   RECOVERY_CONFLICT_LOCK,
-												   state->wait_event_info,
-												   false);
-			/* we will be woken up when the locks are released */
-			limit_time = 0;
+					/* we will be woken up when the locks are released */
+					limit_time = 0;
+				}
+				else
+				{
+					/* all done */
+					return;
+				}
+			}
+			else
+			{
+				/*
+				 * Wait a little bit for the signaled backend to die before
+				 * retrying, so that we avoid flooding an unresponsive backend
+				 * when system is heavily loaded.
+				 */
+				limit_time = TimestampTzPlusMilliseconds(now, 5);
+			}
 		}
 		else
 		{
@@ -813,12 +742,18 @@ ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state)
 			{
 				VirtualTransactionId *backends;
 
-				backends = GetLockConflicts(&state->locktag, AccessExclusiveLock, NULL);
+				if (state->vxids == NULL)
+				{
+					state->vxids = GetLockConflicts(&state->locktag,
+													AccessExclusiveLock, NULL);
+					state->remaining_idx = 0;
+				}
 
 				/*
 				 * Send signals to all the backends holding the conflicting
 				 * locks, to ask them to check themselves for deadlocks.
 				 */
+				backends = &state->vxids[state->remaining_idx];
 				while (VirtualTransactionIdIsValid(*backends))
 				{
 					(void) SignalRecoveryConflictWithVirtualXID(*backends,
@@ -839,6 +774,25 @@ ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state)
 			state->deadlock_check_needed = false;
 			deadlock_time = 0;
 		}
+	}
+
+	if (state->standby_wait_ms != -1)
+	{
+		TimestampTz retry_time;
+
+		retry_time = TimestampTzPlusMilliseconds(now, state->standby_wait_ms);
+
+		if (wakeup_time == 0 || retry_time < wakeup_time)
+			wakeup_time = retry_time;
+
+		/*
+		 * Nothing sets our latch when a virtual transaction ends, so retry
+		 * after a short sleep.  Progressively increase the sleep times, but
+		 * not to more than 1s.
+		 */
+		state->standby_wait_ms *= 2;
+		if (state->standby_wait_ms > 1000)
+			state->standby_wait_ms = 1000;
 	}
 
 	/*

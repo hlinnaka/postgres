@@ -93,6 +93,18 @@ typedef struct ResolveRecoveryConflictState
 		LOCKTAG locktag;	/* when waiting for a lock */
 	};
 
+	/*
+	 * 'vxids' is set when waiting for a list of virtual xids.  It is also
+	 * used when waiting for a lock, to track the holders of the conflicting
+	 * locks, after we have decided to resolve the conflict by killing the
+	 * lock holders.
+	 *
+	 * 'remaining_idx' is the index to the next virtual xid in the list that's
+	 * still running.
+	 */
+	VirtualTransactionId *vxids;
+	int			remaining_idx;
+
 	/* When did we start waiting? Some timeouts are calculated from this */
 	TimestampTz wait_start;
 
@@ -104,6 +116,9 @@ typedef struct ResolveRecoveryConflictState
 	 * deadlock_timeout is reached.
 	 */
 	bool		deadlock_check_needed;
+
+	/* Exponential backoff between polls (-1 if not used) */
+	int			standby_wait_ms;
 } ResolveRecoveryConflictState;
 
 extern void BeginResolveRecoveryConflictWithLock(ResolveRecoveryConflictState *state, LOCKTAG locktag);
