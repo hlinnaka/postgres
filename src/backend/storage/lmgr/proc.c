@@ -1372,9 +1372,9 @@ ProcSleep(LOCALLOCK *locallock)
 	LOCK	   *lock = locallock->lock;
 	uint32		hashcode = locallock->hashcode;
 	LWLock	   *partitionLock = LockHashPartitionLock(hashcode);
-	TimestampTz standbyWaitStart = 0;
 	bool		allow_autovacuum_cancel = true;
-	bool		logged_recovery_conflict = false;
+	ResolveRecoveryConflictState resolve_state;
+	bool		resolving_recovery_conflict = false;
 	bool		logged_lock_wait = false;
 	ProcWaitStatus myWaitStatus;
 	DeadLockState deadlock_state;
@@ -1445,14 +1445,6 @@ ProcSleep(LOCALLOCK *locallock)
 		pg_atomic_write_u64(&MyProc->waitStart,
 							get_timeout_start_time(DEADLOCK_TIMEOUT));
 	}
-	else if (log_recovery_conflict_waits)
-	{
-		/*
-		 * Set the wait start timestamp if logging is enabled and in hot
-		 * standby.
-		 */
-		standbyWaitStart = GetCurrentTimestamp();
-	}
 
 	/*
 	 * If somebody wakes us between LWLockRelease and WaitLatch, the latch
@@ -1472,43 +1464,17 @@ ProcSleep(LOCALLOCK *locallock)
 	{
 		if (InHotStandby)
 		{
-			bool		maybe_log_conflict =
-				(standbyWaitStart != 0 && !logged_recovery_conflict);
-
-			/* Set a timer and wait for that or for the lock to be granted */
-			ResolveRecoveryConflictWithLock(locallock->tag.lock,
-											maybe_log_conflict);
+			if (!resolving_recovery_conflict)
+			{
+				BeginResolveRecoveryConflictWithLock(&resolve_state, locallock->tag.lock);
+				resolving_recovery_conflict = true;
+			}
 
 			/*
-			 * Emit the log message if the startup process is waiting longer
-			 * than deadlock_timeout for recovery conflict on lock.
+			 * Wait for the lock to be granted, canceling backends holding
+			 * conflicting locks if needed
 			 */
-			if (maybe_log_conflict)
-			{
-				TimestampTz now = GetCurrentTimestamp();
-
-				if (TimestampDifferenceExceeds(standbyWaitStart, now,
-											   DeadlockTimeout))
-				{
-					VirtualTransactionId *vxids;
-					int			cnt;
-
-					vxids = GetLockConflicts(&locallock->tag.lock,
-											 AccessExclusiveLock, &cnt);
-
-					/*
-					 * Log the recovery conflict and the list of PIDs of
-					 * backends holding the conflicting lock. Note that we do
-					 * logging even if there are no such backends right now
-					 * because the startup process here has already waited
-					 * longer than deadlock_timeout.
-					 */
-					LogRecoveryConflict(RECOVERY_CONFLICT_LOCK,
-										standbyWaitStart, now,
-										cnt > 0 ? vxids : NULL, true);
-					logged_recovery_conflict = true;
-				}
-			}
+			ResolveRecoveryConflictWait(&resolve_state);
 		}
 		else
 		{
@@ -1776,13 +1742,12 @@ ProcSleep(LOCALLOCK *locallock)
 	}
 
 	/*
-	 * Emit the log message if recovery conflict on lock was resolved but the
-	 * startup process waited longer than deadlock_timeout for it.
+	 * Clean up after the recovery conflict wait.  This emits the log message
+	 * if log_recovery_conflict_waits was enabled and the startup process
+	 * waited longer than deadlock_timeout.
 	 */
-	if (InHotStandby && logged_recovery_conflict)
-		LogRecoveryConflict(RECOVERY_CONFLICT_LOCK,
-							standbyWaitStart, GetCurrentTimestamp(),
-							NULL, false);
+	if (resolving_recovery_conflict)
+		FinishResolveRecoveryConflict(&resolve_state);
 
 	/*
 	 * We don't have to do anything else, because the awaker did all the

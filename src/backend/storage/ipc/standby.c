@@ -596,55 +596,30 @@ ResolveRecoveryConflictWithDatabase(Oid dbid)
 }
 
 /*
- * ResolveRecoveryConflictWithLock is called from ProcSleep()
- * to resolve conflicts with other backends holding relation locks.
- *
- * The WaitLatch sleep normally done in ProcSleep()
- * (when not InHotStandby) is performed here, for code clarity.
- *
- * We either resolve conflicts immediately or wait until the max standby
- * delay is reached.
- *
- * Resolve conflicts by canceling to all backends holding a conflicting
- * lock.  As we are already queued to be granted the lock, no new lock
- * requests conflicting with ours will be granted in the meantime.
- *
- * We also must check for deadlocks involving the Startup process and
- * hot-standby backend processes. If deadlock_timeout is reached in
- * this function, all the backends holding the conflicting locks are
- * requested to check themselves for deadlocks.
- *
- * logging_conflict should be true if the recovery conflict has not been
- * logged yet even though logging is enabled. After deadlock_timeout is
- * reached and the request for deadlock check is sent, we wait again to
- * be signaled by the release of the lock if logging_conflict is false.
- * Otherwise we return without waiting again so that the caller can report
- * the recovery conflict. In this case, then, this function is called again
- * with logging_conflict=false (because the recovery conflict has already
- * been logged) and we will wait again for the lock to be released.
+ * This is called from ProcSleep(), to resolve conflicts with other backends
+ * holding relation locks.  Use this to start the sleep, and poll until the
+ * lock is acquired, calling ResolveRecoveryConflictWait() to sleep between
+ * the poll iterations.
  */
 void
-ResolveRecoveryConflictWithLock(LOCKTAG locktag, bool logging_conflict)
+BeginResolveRecoveryConflictWithLock(ResolveRecoveryConflictState *state, LOCKTAG locktag)
 {
-	TimestampTz limit_time;
-	TimestampTz deadlock_time;
-	TimestampTz wakeup_time;
-	TimestampTz now;
-
 	Assert(InHotStandby);
 
-	limit_time = GetStandbyLimitTime();
-	now = GetCurrentTimestamp();
+	/* adjust the process title to indicate that it's waiting */
+	set_ps_display_suffix("waiting");
+
+	state->reason = RECOVERY_CONFLICT_LOCK;
+	state->wait_event_info =  PG_WAIT_LOCK | locktag.locktag_type;
+	state->locktag = locktag;
+	state->wait_start = GetCurrentTimestamp();
+	state->logged_recovery_conflict = false;
+	state->deadlock_check_needed = true;
 
 	/*
 	 * Update waitStart if first time through after the startup process
-	 * started waiting for the lock. It should not be updated every time
-	 * ResolveRecoveryConflictWithLock() is called during the wait.
-	 *
-	 * Use the current time obtained for comparison with limit_time as
-	 * waitStart (i.e., the time when this process started waiting for the
-	 * lock). Since getting the current time newly can cause overhead, we
-	 * reuse the already-obtained time to avoid that overhead.
+	 * started waiting for the lock.  It should not be updated every time
+	 * ResolveRecoveryConflictWait() is called during the wait.
 	 *
 	 * Note that waitStart is updated without holding the lock table's
 	 * partition lock, to avoid the overhead by additional lock acquisition.
@@ -654,228 +629,264 @@ ResolveRecoveryConflictWithLock(LOCKTAG locktag, bool logging_conflict)
 	 * look at "waitstart" when waiting for the lock for a long time.
 	 */
 	if (pg_atomic_read_u64(&MyProc->waitStart) == 0)
-		pg_atomic_write_u64(&MyProc->waitStart, now);
-
-	if (now >= limit_time && limit_time != 0)
-	{
-		/*
-		 * We're already behind, so clear a path as quickly as possible.
-		 */
-		VirtualTransactionId *backends;
-
-		backends = GetLockConflicts(&locktag, AccessExclusiveLock, NULL);
-
-		/*
-		 * Prevent ResolveRecoveryConflictWithVirtualXIDs() from reporting
-		 * "waiting" in PS display by disabling its argument report_waiting
-		 * because the caller, WaitOnLock(), has already reported that.
-		 */
-		ResolveRecoveryConflictWithVirtualXIDs(backends,
-											   RECOVERY_CONFLICT_LOCK,
-											   PG_WAIT_LOCK | locktag.locktag_type,
-											   false);
-
-		/* Wait to be signaled by the release of the Relation Lock */
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH,
-						 0, PG_WAIT_LOCK | locktag.locktag_type);
-		ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
-		return;
-	}
-
-	/*
-	 * Wait (or wait again) until limit_time, and check for deadlocks as well
-	 * if we will be waiting longer than deadlock_timeout.
-	 */
-	deadlock_time = TimestampTzPlusMilliseconds(now, DeadlockTimeout);
-	if (limit_time != 0 && limit_time < deadlock_time)
-		wakeup_time = limit_time;
-	else
-		wakeup_time = deadlock_time;
-	(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
-					 TimestampDifferenceMilliseconds(now, wakeup_time),
-					 PG_WAIT_LOCK | locktag.locktag_type);
-	ResetLatch(MyLatch);
-	CHECK_FOR_INTERRUPTS();
-
-	/*
-	 * Exit if limit_time is reached. Then all the backends holding
-	 * conflicting locks will be canceled in the next
-	 * ResolveRecoveryConflictWithLock() call.
-	 */
-	now = GetCurrentTimestamp();
-	if (limit_time != 0 && now >= limit_time)
-		return;
-
-	if (now >= deadlock_time)
-	{
-		VirtualTransactionId *backends;
-		int			wakeEvents;
-		long		timeout;
-
-		backends = GetLockConflicts(&locktag, AccessExclusiveLock, NULL);
-
-		/* Quick exit if there's no work to be done */
-		if (!VirtualTransactionIdIsValid(*backends))
-			return;
-
-		/*
-		 * Send signals to all the backends holding the conflicting locks, to
-		 * ask them to check themselves for deadlocks.
-		 */
-		while (VirtualTransactionIdIsValid(*backends))
-		{
-			(void) SignalRecoveryConflictWithVirtualXID(*backends,
-														RECOVERY_CONFLICT_STARTUP_DEADLOCK);
-			backends++;
-		}
-
-		/*
-		 * Exit if the recovery conflict has not been logged yet even though
-		 * logging is enabled, so that the caller can log that. Then
-		 * RecoveryConflictWithLock() is called again and we will wait again
-		 * for the lock to be released.
-		 */
-		if (logging_conflict)
-			return;
-
-		/*
-		 * Wait again here to be signaled by the release of the Relation Lock,
-		 * to prevent the subsequent RecoveryConflictWithLock() from causing
-		 * deadlock_timeout and sending a request for deadlocks check again.
-		 * Otherwise the request continues to be sent every deadlock_timeout
-		 * until the relation locks are released or limit_time is reached.
-		 */
-		wakeEvents = WL_LATCH_SET | WL_EXIT_ON_PM_DEATH;
-		timeout = 0;
-		if (limit_time != 0)
-		{
-			now = GetCurrentTimestamp();
-			timeout = TimestampDifferenceMilliseconds(now, limit_time);
-			wakeEvents |= WL_TIMEOUT;
-		}
-		(void) WaitLatch(MyLatch, wakeEvents, timeout,
-						 PG_WAIT_LOCK | locktag.locktag_type);
-		ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
-	}
+		pg_atomic_write_u64(&MyProc->waitStart, state->wait_start);
 }
 
 /*
- * ResolveRecoveryConflictWithBufferPin is called from LockBufferForCleanup()
- * to resolve conflicts with other backends holding buffer pins.
+ * This is called from LockBufferForCleanup() to resolve conflicts with other
+ * backends holding buffer pins.  Use this to start the sleep, and poll until
+ * the buffer cleanup lock is acquired, calling ResolveRecoveryConflictWait()
+ * to sleep between the poll iterations.
+ */
+void
+BeginResolveRecoveryConflictWithBufferPin(ResolveRecoveryConflictState *state,
+										  Buffer buffer)
+{
+	Assert(InHotStandby);
+
+	/* Publish the buffer that Startup process waits on */
+	SetStartupBufferPinWaitBuf(buffer);
+
+	/* adjust the process title to indicate that it's waiting */
+	set_ps_display_suffix("waiting");
+
+	state->reason = RECOVERY_CONFLICT_BUFFERPIN;
+	state->wait_event_info = WAIT_EVENT_BUFFER_CLEANUP;
+	state->buffer = buffer;
+	state->wait_start = GetCurrentTimestamp();
+	state->logged_recovery_conflict = false;
+	state->deadlock_check_needed = true;
+
+	/* don't adjust MyProc->waitStart here, that's only for lock waits */
+}
+
+/*
+ * ResolveRecoveryConflictWait is called to sleep while waiting for other
+ * backends to get out of the way of the startup process.  The resource we're
+ * waiting for depends on the 'reason'; it can be a lock, a buffer pin, or a
+ * list of (virtual) transactions.  The caller must check whether the conflict
+ * has been cleared before calling this, and must call this again after this
+ * returns, for as long as the conflict persists.  After the conflict has been
+ * resolved, call FinishResolveRecoveryConflict() to clean up.
  *
- * The sleep normally done in LockBufferForCleanup() (when not InHotStandby)
- * is performed here, for code clarity.
+ * We either resolve conflicts immediately or wait until the max standby delay
+ * is reached.
  *
- * We either resolve conflicts immediately or set a timeout to wake us at
- * the limit of our patience (and then again afterwards).
+ * The exact method of clearing conflicts depends on the kind of conflict:
  *
- * Resolve conflicts by sending a PROCSIG signal to all backends to check if
- * they hold one of the buffer pins that is blocking Startup process. If so,
- * those backends will take an appropriate error action, ERROR or FATAL.
+ * - If we're waiting for a lock, we cancel all backends holding a conflicting
+ *   lock (TODO: is that true?).  As we are already queued to be granted the
+ *   lock, no new lock requests conflicting with ours will be granted in the
+ *   meantime.
  *
- * We also must check for deadlocks.  Deadlocks occur because if queries
- * wait on a lock, that must be behind an AccessExclusiveLock, which can only
- * be cleared if the Startup process replays a transaction completion record.
- * If Startup process is also waiting then that is a deadlock. The deadlock
- * can occur if the query is waiting and then the Startup sleeps, or if
- * Startup is sleeping and the query waits on a lock. We protect against
- * only the former sequence here, the latter sequence is checked prior to
- * the query sleeping, in CheckRecoveryConflictDeadlock().
+ * - If we're waiting for backends holding buffer pins, conflicts are resolved
+ *   by sending a PROCSIG signal to all backends to check if they hold one of
+ *   the buffer pins that is blocking Startup process.  If so, those backends
+ *   will take an appropriate error action, ERROR or FATAL.
+ *
+ * - If we're waiting for virtual XIDs, conflicts are similarly handled by
+ *   sending a PROCSIG signal to the backends running those transactions.  The
+ *   backends will ERROR or FATAL upon receiving the signal.
+ *
+ * We also must check for deadlocks involving the Startup process and
+ * hot-standby backend processes:
+ *
+ * - Deadlocks involving locks occur because if queries wait on a lock, that
+ *   must be behind an AccessExclusiveLock, which can only be cleared if the
+ *   Startup process replays a transaction completion record.  If Startup
+ *   process is also waiting then that is a deadlock. The deadlock can occur
+ *   if the query is waiting and then the Startup sleeps, or if Startup is
+ *   sleeping and the query waits on a lock. We protect against only the
+ *   former sequence here, the latter sequence is checked prior to the query
+ *   sleeping, in CheckRecoveryConflictDeadlock().
+ *
+ * - Deadlocks involving buffer pins can happen because TODO
  *
  * Deadlocks are extremely rare, and relatively expensive to check for,
  * so we don't do a deadlock check right away ... only if we have had to wait
  * at least deadlock_timeout.
  */
 void
-ResolveRecoveryConflictWithBufferPin(void)
+ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state)
 {
 	TimestampTz limit_time;
-	TimestampTz deadlock_time;
-	TimestampTz wakeup_time;
+	TimestampTz deadlock_time = 0;
+	TimestampTz wakeup_time = 0;
 	TimestampTz now;
 
 	Assert(InHotStandby);
+	Assert(state->reason == RECOVERY_CONFLICT_LOCK ||
+		   state->reason == RECOVERY_CONFLICT_BUFFERPIN);
 
-	limit_time = GetStandbyLimitTime();
 	now = GetCurrentTimestamp();
 
-	if (now >= limit_time && limit_time != 0)
+	/*
+	 * Emit the log message if the startup process is waiting longer than
+	 * deadlock_timeout for the recovery conflict.
+	 */
+	if (log_recovery_conflict_waits &&
+		!state->logged_recovery_conflict &&
+		TimestampDifferenceExceeds(state->wait_start, now, DeadlockTimeout))
 	{
-		/*
-		 * We're already behind, so clear a path as quickly as possible.
-		 */
-		SendRecoveryConflictWithBufferPin(RECOVERY_CONFLICT_BUFFERPIN);
+		if (state->reason == RECOVERY_CONFLICT_LOCK)
+		{
+			VirtualTransactionId *vxids;
+			int			cnt;
 
-		/*
-		 * Wait to be signaled by UnpinBuffer, or for the self-imposed timeout
-		 * to expire.
-		 *
-		 * (The timeout is needed because a backend that pins the buffer after
-		 * it has processed our signal would never be told to cancel, and
-		 * UnpinBuffer only wakes us when the last other pin goes away.  So
-		 * wake up periodically, to let our caller recheck the buffer and come
-		 * back here to resend the signal.)
-		 */
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 BUFFERPIN_CONFLICT_RESEND_MS,
-						 WAIT_EVENT_BUFFER_CLEANUP);
-		ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
-		return;
+			vxids = GetLockConflicts(&state->locktag,
+									 AccessExclusiveLock, &cnt);
+
+			/*
+			 * Log the recovery conflict and the list of PIDs of
+			 * backends holding the conflicting lock. Note that we do
+			 * logging even if there are no such backends right now
+			 * because the startup process here has already waited
+			 * longer than deadlock_timeout.
+			 */
+			LogRecoveryConflict(RECOVERY_CONFLICT_LOCK,
+								state->wait_start, now,
+								cnt > 0 ? vxids : NULL, true);
+		}
+		else
+		{
+			LogRecoveryConflict(RECOVERY_CONFLICT_BUFFERPIN,
+								state->wait_start, now, NULL, true);
+		}
+		state->logged_recovery_conflict = true;
 	}
 
 	/*
-	 * Wait to be signaled by UnpinBuffer, or until limit_time is reached.
-	 * Check for deadlocks as well if we will be waiting longer than
-	 * deadlock_timeout.
-	 *
-	 * We assume that only UnpinBuffer() or timeout can wake us up here.
-	 * WakeupRecovery() called by walreceiver cannot do that because it uses a
-	 * different latch than what ProcSendSignal() / ProcWaitForSignal()
-	 * uses. Other uses of the general process latch, like procsignals or
-	 * SIGALRM timers, can cause spurious wakeups though. That's harmless,
-	 * because the caller rechecks the buffer and calls us again, as long as
-	 * it doesn't happen so frequently that it prevents us from ever reaching
-	 * the deadlock timeout.
+	 * If we're already behind, clear a path as quickly as possible.
 	 */
-	deadlock_time = TimestampTzPlusMilliseconds(now, DeadlockTimeout);
-	if (limit_time != 0 && limit_time < deadlock_time)
-		wakeup_time = limit_time;
-	else
-		wakeup_time = deadlock_time;
-	(void) WaitLatch(MyLatch,
-					 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-					 TimestampDifferenceMilliseconds(now, wakeup_time),
-					 WAIT_EVENT_BUFFER_CLEANUP);
-	ResetLatch(MyLatch);
-	CHECK_FOR_INTERRUPTS();
-
-	now = GetCurrentTimestamp();
+	limit_time = GetStandbyLimitTime();
 	if (limit_time != 0 && now >= limit_time)
 	{
-		/* Limit reached, time to signal the backends holding the pin */
-		SendRecoveryConflictWithBufferPin(RECOVERY_CONFLICT_BUFFERPIN);
+		if (state->reason == RECOVERY_CONFLICT_LOCK)
+		{
+			VirtualTransactionId *backends;
+
+			backends = GetLockConflicts(&state->locktag,
+										AccessExclusiveLock, NULL);
+
+			/*
+			 * Prevent ResolveRecoveryConflictWithVirtualXIDs() from reporting
+			 * "waiting" in PS display by disabling its argument report_waiting
+			 * because the caller, WaitOnLock(), has already reported that.
+			 */
+			ResolveRecoveryConflictWithVirtualXIDs(backends,
+												   RECOVERY_CONFLICT_LOCK,
+												   state->wait_event_info,
+												   false);
+			/* we will be woken up when the locks are released */
+			limit_time = 0;
+		}
+		else
+		{
+			SendRecoveryConflictWithBufferPin(RECOVERY_CONFLICT_BUFFERPIN);
+
+			/*
+			 * Wait to be signaled by UnpinBuffer, or for the self-imposed
+			 * timeout to expire.
+			 *
+			 * (The timeout is needed because a backend that pins the buffer
+			 * after it has processed our signal would never be told to
+			 * cancel, and UnpinBuffer only wakes us when the last other pin
+			 * goes away.  So wake up periodically, to let our caller recheck
+			 * the buffer and come back here to resend the signal.)
+			 */
+			limit_time = TimestampTzPlusMilliseconds(now, BUFFERPIN_CONFLICT_RESEND_MS);
+		}
+
+		state->deadlock_check_needed = false;
 	}
-	else if (now >= deadlock_time)
+
+	/*
+	 * If it's time to perform deadlock check, do that now
+	 */
+	if (state->deadlock_check_needed)
 	{
-		/*
-		 * Send out a request for hot-standby backends to check themselves for
-		 * deadlocks.
-		 *
-		 * XXX The subsequent ResolveRecoveryConflictWithBufferPin() will wait
-		 * to be signaled by UnpinBuffer() again and send a request for
-		 * deadlocks check if deadlock_timeout happens. This causes the
-		 * request to continue to be sent every deadlock_timeout until the
-		 * buffer is unpinned or limit_time is reached. This would increase
-		 * the workload in the startup process and backends. In practice it
-		 * may not be so harmful because the period that the buffer is kept
-		 * pinned is basically no so long. But we should fix this?
-		 */
-		SendRecoveryConflictWithBufferPin(RECOVERY_CONFLICT_BUFFERPIN_DEADLOCK);
+		deadlock_time = TimestampTzPlusMilliseconds(state->wait_start, DeadlockTimeout);
+
+		if (now >= deadlock_time)
+		{
+			if (state->reason == RECOVERY_CONFLICT_LOCK)
+			{
+				VirtualTransactionId *backends;
+
+				backends = GetLockConflicts(&state->locktag, AccessExclusiveLock, NULL);
+
+				/*
+				 * Send signals to all the backends holding the conflicting
+				 * locks, to ask them to check themselves for deadlocks.
+				 */
+				while (VirtualTransactionIdIsValid(*backends))
+				{
+					(void) SignalRecoveryConflictWithVirtualXID(*backends,
+																RECOVERY_CONFLICT_STARTUP_DEADLOCK);
+					backends++;
+				}
+			}
+			else
+			{
+				Assert(state->reason == RECOVERY_CONFLICT_BUFFERPIN);
+
+				/*
+				 * Send out a request for hot-standby backends to check
+				 * themselves for deadlocks.
+				 */
+				SendRecoveryConflictWithBufferPin(RECOVERY_CONFLICT_BUFFERPIN_DEADLOCK);
+			}
+			state->deadlock_check_needed = false;
+			deadlock_time = 0;
+		}
 	}
+
+	/*
+	 * Wait until the next deadline
+	 */
+	if (limit_time != 0 && (wakeup_time == 0 || limit_time < wakeup_time))
+		wakeup_time = limit_time;
+	if (deadlock_time != 0 && (wakeup_time == 0 || deadlock_time < wakeup_time))
+		wakeup_time = deadlock_time;
+
+	if (wakeup_time != 0)
+	{
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
+						 TimestampDifferenceMilliseconds(now, wakeup_time),
+						 state->wait_event_info);
+	}
+	else
+	{
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH,
+						 0,
+						 state->wait_event_info);
+	}
+	ResetLatch(MyLatch);
+	CHECK_FOR_INTERRUPTS();
+}
+
+/*
+ * Finish the ResolveRecoveryConflictWait() sleep.  This cleans up
+ * resources, resets process title, and logs the end of the wait for
+ * log_recovery_conflict_waits if needed.
+ */
+void
+FinishResolveRecoveryConflict(ResolveRecoveryConflictState *state)
+{
+	if (state->reason == RECOVERY_CONFLICT_BUFFERPIN)
+		SetStartupBufferPinWaitBuf(InvalidBuffer);
+
+	/*
+	 * Emit the log message if recovery conflict was resolved but the startup
+	 * process waited longer than deadlock_timeout for it.
+	 */
+	if (state->logged_recovery_conflict)
+		LogRecoveryConflict(state->reason,
+							state->wait_start, GetCurrentTimestamp(),
+							NULL, false);
+
+	/* reset ps display to remove the suffix that we added */
+	set_ps_display_remove_suffix();
 }
 
 static void

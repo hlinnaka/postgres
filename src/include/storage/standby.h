@@ -78,8 +78,39 @@ extern void ResolveRecoveryConflictWithSnapshotFullXid(FullTransactionId snapsho
 extern void ResolveRecoveryConflictWithTablespace(Oid tsid);
 extern void ResolveRecoveryConflictWithDatabase(Oid dbid);
 
-extern void ResolveRecoveryConflictWithLock(LOCKTAG locktag, bool logging_conflict);
-extern void ResolveRecoveryConflictWithBufferPin(void);
+
+/*
+ * State for a polling loop around ResolveRecoveryConflictWait()
+ */
+typedef struct ResolveRecoveryConflictState
+{
+	/* information about what we're waiting for */
+	RecoveryConflictReason reason;
+	uint32		wait_event_info;
+	union
+	{
+		Buffer	buffer;		/* when waiting for a buffer */
+		LOCKTAG locktag;	/* when waiting for a lock */
+	};
+
+	/* When did we start waiting? Some timeouts are calculated from this */
+	TimestampTz wait_start;
+
+	/* Have we logged that the wait is taking longer than deadlock_timeout? */
+	bool		logged_recovery_conflict;
+
+	/*
+	 * If true, backends are asked to check for deadlocks when
+	 * deadlock_timeout is reached.
+	 */
+	bool		deadlock_check_needed;
+} ResolveRecoveryConflictState;
+
+extern void BeginResolveRecoveryConflictWithLock(ResolveRecoveryConflictState *state, LOCKTAG locktag);
+extern void BeginResolveRecoveryConflictWithBufferPin(ResolveRecoveryConflictState *state, Buffer buffer);
+extern void ResolveRecoveryConflictWait(ResolveRecoveryConflictState *state);
+extern void FinishResolveRecoveryConflict(ResolveRecoveryConflictState *state);
+
 extern void CheckRecoveryConflictDeadlock(void);
 extern void LogRecoveryConflict(RecoveryConflictReason reason, TimestampTz wait_start,
 								TimestampTz now, VirtualTransactionId *wait_list,

@@ -6722,9 +6722,8 @@ void
 LockBufferForCleanup(Buffer buffer)
 {
 	BufferDesc *bufHdr;
-	TimestampTz waitStart = 0;
-	bool		waiting = false;
-	bool		logged_recovery_conflict = false;
+	ResolveRecoveryConflictState resolve_state;
+	bool		resolving_recovery_conflict = false;
 
 	Assert(BufferIsPinned(buffer));
 	Assert(PinCountWaitBuf == NULL);
@@ -6800,47 +6799,18 @@ LockBufferForCleanup(Buffer buffer)
 		/* Wait to be signaled by UnpinBuffer() */
 		if (InHotStandby)
 		{
-			if (!waiting)
+			/* Prepare for the sleep on first iteration */
+			if (!resolving_recovery_conflict)
 			{
-				/* adjust the process title to indicate that it's waiting */
-				set_ps_display_suffix("waiting");
-				waiting = true;
+				BeginResolveRecoveryConflictWithBufferPin(&resolve_state, buffer);
+				resolving_recovery_conflict = true;
 			}
 
 			/*
-			 * Emit the log message if the startup process is waiting longer
-			 * than deadlock_timeout for recovery conflict on buffer pin.
-			 *
-			 * Skip this if first time through because the startup process has
-			 * not started waiting yet in this case. So, the wait start
-			 * timestamp is set after this logic.
+			 * Wait to be signaled by UnpinBuffer(), or for a retry timeout to
+			 * be reached.
 			 */
-			if (waitStart != 0 && !logged_recovery_conflict)
-			{
-				TimestampTz now = GetCurrentTimestamp();
-
-				if (TimestampDifferenceExceeds(waitStart, now,
-											   DeadlockTimeout))
-				{
-					LogRecoveryConflict(RECOVERY_CONFLICT_BUFFERPIN,
-										waitStart, now, NULL, true);
-					logged_recovery_conflict = true;
-				}
-			}
-
-			/*
-			 * Set the wait start timestamp if logging is enabled and first
-			 * time through.
-			 */
-			if (log_recovery_conflict_waits && waitStart == 0)
-				waitStart = GetCurrentTimestamp();
-
-			/* Publish the buffer that Startup process waits on */
-			SetStartupBufferPinWaitBuf(buffer);
-			/* Set alarm and then wait to be signaled by UnpinBuffer() */
-			ResolveRecoveryConflictWithBufferPin();
-			/* Reset the published buffer */
-			SetStartupBufferPinWaitBuf(InvalidBuffer);
+			ResolveRecoveryConflictWait(&resolve_state);
 		}
 		else
 			ProcWaitForSignal(WAIT_EVENT_BUFFER_CLEANUP);
@@ -6869,20 +6839,12 @@ LockBufferForCleanup(Buffer buffer)
 cleanup_lock_acquired:
 
 	/*
-	 * Emit the log message if recovery conflict on buffer pin was resolved
-	 * but the startup process waited longer than deadlock_timeout for it.
+	 * Clean up after the recovery conflict wait.  This emits the log message
+	 * if log_recovery_conflict_waits was enabled and the startup process
+	 * waited longer than deadlock_timeout.
 	 */
-	if (logged_recovery_conflict)
-		LogRecoveryConflict(RECOVERY_CONFLICT_BUFFERPIN,
-							waitStart, GetCurrentTimestamp(),
-							NULL, false);
-
-	if (waiting)
-	{
-		/* reset ps display to remove the suffix if we added one */
-		set_ps_display_remove_suffix();
-		waiting = false;
-	}
+	if (resolving_recovery_conflict)
+		FinishResolveRecoveryConflict(&resolve_state);
 
 	return;
 }
