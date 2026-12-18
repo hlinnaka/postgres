@@ -47,8 +47,10 @@
 #include "common/string.h"
 #include "pqexpbuffer.h"
 
+enum tabCompletionMode;
 
 extern char *gets_interactive(const char *prompt, PQExpBuffer query_buf,
+							  enum tabCompletionMode completion_mode,
 							  PromptInterruptContext *prompt_ctx);
 extern char *gets_fromFile(FILE *source, PromptInterruptContext *prompt_ctx);
 
